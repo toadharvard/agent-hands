@@ -301,6 +301,9 @@ func cmdOTP(match string, openSMS, raw bool) {
 			_ = lf.Close()
 		}()
 	}
+	if readPID() == 0 {
+		defer func() { _ = exec.Command(iphBin, "stop").Run() }()
+	}
 	if openSMS {
 		if out, err := exec.Command(iphBin, "launch", "com.apple.MobileSMS").CombinedOutput(); err != nil {
 			fail("iph launch MobileSMS failed: "+strings.TrimSpace(string(out)), 1)
