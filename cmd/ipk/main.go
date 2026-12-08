@@ -12,11 +12,19 @@ import (
 	"time"
 )
 
-const pidFile = "/tmp/ipk.pid"
+const (
+	pidFile  = "/tmp/ipk.pid"
+	lockFile = "/tmp/ipk.lock"
+)
 
 func jout(v any) {
 	b, _ := json.Marshal(v)
 	os.Stdout.Write(append(b, '\n'))
+}
+
+func fail(msg string, code int) {
+	fmt.Fprintf(os.Stderr, "ipk: %s\n", msg)
+	os.Exit(code)
 }
 
 func readPID() int {
@@ -36,12 +44,12 @@ func readPID() int {
 	return pid
 }
 
-func iphBin() string {
-	if p, err := exec.LookPath("iph"); err == nil {
+func resolveBin(name string) string {
+	if p, err := exec.LookPath(name); err == nil {
 		return p
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".local", "bin", "iph")
+	return filepath.Join(home, ".local", "bin", name)
 }
 
 func runDaemon(interval int) {
@@ -51,19 +59,147 @@ func runDaemon(interval int) {
 			_ = os.Remove(pidFile)
 		}
 	}()
-	bin := iphBin()
+	bin := resolveBin("iph")
 	fails := 0
 	for {
-		if err := exec.Command(bin, "key", "0xe1").Run(); err == nil {
-			fails = 0
-		} else {
-			fails++
-			if fails >= 3 {
-				return
+		lf, err := os.OpenFile(lockFile, os.O_CREATE|os.O_RDWR, 0o600)
+		if err == nil {
+			if syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+				// 1px corner swipe keeps screen awake without hiding on-screen keyboard or triggering status-bar scroll
+				if err := exec.Command(bin, "swipe", "0,873", "1,873").Run(); err == nil {
+					fails = 0
+				} else {
+					fails++
+					if fails >= 3 {
+						_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+						_ = lf.Close()
+						return
+					}
+				}
+				_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 			}
+			_ = lf.Close()
 		}
 		time.Sleep(time.Duration(interval) * time.Second)
 	}
+}
+
+func resolvePinFromProvider(provider, itemID, field string) (string, string) {
+	var cmd *exec.Cmd
+	switch provider {
+	case "bwv":
+		cmd = exec.Command(resolveBin("bwv"), "plugin")
+	default:
+		cmd = exec.Command(resolveBin(provider))
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"protocol": "agent-browser.plugin.v1",
+		"type":     "pin.resolve",
+		"request": map[string]any{
+			"itemRef": itemID,
+			"field":   field,
+		},
+	})
+	cmd.Stdin = strings.NewReader(string(payload))
+	out, err := cmd.Output()
+	if err != nil {
+		fail("provider '"+provider+"' failed", 1)
+	}
+	var resp struct {
+		Success     bool   `json:"success"`
+		Pin         string `json:"pin"`
+		Name        string `json:"name"`
+		UserMessage string `json:"userMessage"`
+	}
+	if err := json.Unmarshal(out, &resp); err != nil {
+		fail("invalid JSON from provider '"+provider+"'", 1)
+	}
+	if !resp.Success {
+		msg := resp.UserMessage
+		if msg == "" {
+			msg = "provider returned success=false"
+		}
+		fail(msg, 2)
+	}
+	if resp.Pin == "" {
+		fail("provider returned empty PIN", 2)
+	}
+	for _, r := range resp.Pin {
+		if r < '0' || r > '9' {
+			fail("PIN must contain only digits 0-9", 2)
+		}
+	}
+	return resp.Pin, resp.Name
+}
+
+func iphHasDisabledDelete(iphBin string) bool {
+	out, err := exec.Command(iphBin, "read", "--human").Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		low := strings.ToLower(line)
+		if (strings.Contains(low, `"backspace"`) || strings.Contains(low, `"стереть"`) || strings.Contains(low, `"delete"`)) && strings.Contains(low, "(disabled)") {
+			return true
+		}
+	}
+	return false
+}
+
+func iphStillOnPinPad(iphBin string) bool {
+	out, err := exec.Command(iphBin, "read", "--human").Output()
+	if err != nil {
+		return false
+	}
+	s := string(out)
+	return strings.Contains(s, `"1"`) && strings.Contains(s, `"0"`) &&
+		strings.Contains(s, `"5"`) && strings.Contains(s, `"9"`)
+}
+
+func cmdPin(provider, itemID, field string) {
+	if itemID == "" {
+		fail("usage: ipk pin [--provider bwv] --id <uuid> [--field pin]", 64)
+	}
+	pin, name := resolvePinFromProvider(provider, itemID, field)
+	iphBin := resolveBin("iph")
+
+	// Serialize against keep-alive daemon in one place
+	if lf, err := os.OpenFile(lockFile, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_EX)
+		defer func() {
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+			_ = lf.Close()
+		}()
+	}
+
+	delWasDisabled := iphHasDisabledDelete(iphBin)
+	tapDigits := func(digits string) {
+		var js strings.Builder
+		for _, r := range digits {
+			fmt.Fprintf(&js, "tap(%q);\n", string(r))
+		}
+		c := exec.Command(iphBin, "script", "-")
+		c.Stdin = strings.NewReader(js.String())
+		if out, err := c.CombinedOutput(); err != nil {
+			fail("iph script failed: "+strings.TrimSpace(string(out)), 1)
+		}
+	}
+
+	// Tap first digit and retry once if iOS swallowed the first HID touch (delete button stayed disabled)
+	tapDigits(pin[:1])
+	if delWasDisabled && iphHasDisabledDelete(iphBin) {
+		tapDigits(pin[:1])
+	}
+	if len(pin) > 1 {
+		tapDigits(pin[1:])
+	}
+
+	time.Sleep(1 * time.Second)
+	if iphStillOnPinPad(iphBin) {
+		jout(map[string]any{"ok": false, "reason": "still_on_pin_screen", "id": itemID, "name": name, "digits": len(pin)})
+		os.Exit(2)
+	}
+	jout(map[string]any{"ok": true, "id": itemID, "name": name, "digits": len(pin)})
 }
 
 func main() {
@@ -106,11 +242,37 @@ func main() {
 		c := exec.Command(exe, "_daemon", strconv.Itoa(interval))
 		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := c.Start(); err != nil {
-			fmt.Fprintf(os.Stderr, "ipk: start failed: %v\n", err)
-			os.Exit(1)
+			fail("start failed: "+err.Error(), 1)
 		}
 		time.Sleep(150 * time.Millisecond)
 		jout(map[string]any{"ok": true, "pid": c.Process.Pid, "interval_sec": interval})
+	case "pin":
+		provider, id, field := "bwv", "", ""
+		rest := args[1:]
+		for i := 0; i < len(rest); i++ {
+			switch rest[i] {
+			case "--provider":
+				if i+1 < len(rest) {
+					provider = rest[i+1]
+					i++
+				}
+			case "--id":
+				if i+1 < len(rest) {
+					id = rest[i+1]
+					i++
+				}
+			case "--field":
+				if i+1 < len(rest) {
+					field = rest[i+1]
+					i++
+				}
+			default:
+				if id == "" {
+					id = rest[i]
+				}
+			}
+		}
+		cmdPin(provider, id, field)
 	case "_daemon":
 		interval := 25
 		if len(args) > 1 {
@@ -120,7 +282,7 @@ func main() {
 		}
 		runDaemon(interval)
 	default:
-		fmt.Fprintln(os.Stderr, "usage: ipk start [interval_sec] | stop | status")
+		fmt.Fprintln(os.Stderr, "usage: ipk start [interval_sec] | stop | status | pin [--provider bwv] --id <uuid> [--field pin]")
 		os.Exit(64)
 	}
 }
