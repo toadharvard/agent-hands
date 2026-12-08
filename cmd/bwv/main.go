@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"hash"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -286,6 +288,19 @@ func chatDBPath() string {
 	return filepath.Join(home, "Library", "Messages", "chat.db")
 }
 
+func notifDBPath() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "Library", "Group Containers", "group.com.apple.usernoted", "db2", "db")
+}
+
+func notifDBReadable() bool {
+	p := notifDBPath()
+	if _, err := os.Stat(p); err != nil {
+		return false
+	}
+	return exec.Command("/usr/bin/sqlite3", "-readonly", p, "SELECT 1 FROM record LIMIT 1;").Run() == nil
+}
+
 func smsDBInfo() (bool, int) {
 	p := chatDBPath()
 	if _, err := os.Stat(p); err != nil {
@@ -374,6 +389,7 @@ func cmdStatus() {
 		"session_in_keychain": sess != "",
 		"sms_db_readable":     smsOK,
 		"sms_db_rows":         smsRows,
+		"notif_db_readable":   notifDBReadable(),
 	})
 }
 
@@ -486,7 +502,61 @@ func cmdTOTP(itemID string, raw bool) {
 	jout(map[string]any{"id": itemID, "name": it.Name, "code": code, "ttl": ttl})
 }
 
-func cmdSMS(seconds int, raw bool) {
+type otpEntry struct {
+	Source      string `json:"source"`
+	Sender      string `json:"sender"`
+	Code        string `json:"code"`
+	AgeS        int64  `json:"age_s"`
+	TextPreview string `json:"text_preview"`
+}
+
+func parseNotifPlistXML(xmlBytes []byte) (title, subt, body string) {
+	dec := xml.NewDecoder(bytes.NewReader(xmlBytes))
+	var curKey string
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		switch se.Name.Local {
+		case "key":
+			var k string
+			if dec.DecodeElement(&k, &se) == nil {
+				curKey = k
+			}
+		case "string":
+			var v string
+			if dec.DecodeElement(&v, &se) == nil {
+				switch curKey {
+				case "titl":
+					if title == "" {
+						title = v
+					}
+				case "subt":
+					if subt == "" {
+						subt = v
+					}
+				case "body":
+					if body == "" {
+						body = v
+					}
+				}
+			}
+			curKey = ""
+		default:
+			if se.Name.Local != "dict" && se.Name.Local != "plist" {
+				curKey = ""
+			}
+		}
+	}
+	return title, subt, body
+}
+
+func readSMSOTPs(seconds int) ([]otpEntry, error) {
 	p := chatDBPath()
 	appleNow := time.Now().Unix() - 978307200
 	cutoffNS := (appleNow - int64(seconds)) * 1_000_000_000
@@ -499,7 +569,7 @@ func cmdSMS(seconds int, raw bool) {
 	)
 	out, err := exec.Command("/usr/bin/sqlite3", "-readonly", "-json", p, q).CombinedOutput()
 	if err != nil {
-		fail("cannot read Messages DB (grant Full Disk Access to terminal): "+strings.TrimSpace(string(out)), 2)
+		return nil, fmt.Errorf("cannot read Messages DB (grant Full Disk Access to terminal): %s", strings.TrimSpace(string(out)))
 	}
 	var rows []struct {
 		Sender string `json:"sender"`
@@ -510,7 +580,7 @@ func cmdSMS(seconds int, raw bool) {
 	if len(strings.TrimSpace(string(out))) > 0 {
 		_ = json.Unmarshal(out, &rows)
 	}
-	results := []map[string]any{}
+	results := []otpEntry{}
 	for _, r := range rows {
 		txt := r.Text
 		if txt == "" {
@@ -528,21 +598,125 @@ func cmdSMS(seconds int, raw bool) {
 		if len(preview) > 120 {
 			preview = preview[:120]
 		}
-		results = append(results, map[string]any{
-			"sender":       r.Sender,
-			"code":         code,
-			"age_s":        age,
-			"text_preview": preview,
+		results = append(results, otpEntry{
+			Source:      "sms",
+			Sender:      r.Sender,
+			Code:        code,
+			AgeS:        age,
+			TextPreview: preview,
 		})
+	}
+	return results, nil
+}
+
+func readNotifOTPs(seconds int) []otpEntry {
+	p := notifDBPath()
+	appleNow := time.Now().Unix() - 978307200
+	cutoff := appleNow - int64(seconds)
+	q := fmt.Sprintf(
+		"SELECT COALESCE(a.identifier,'') AS app, r.delivered_date AS ddate, COALESCE(HEX(r.data),'') AS hdata "+
+			"FROM record r JOIN app a ON r.app_id = a.app_id "+
+			"WHERE r.delivered_date >= %d ORDER BY r.delivered_date DESC LIMIT 30;",
+		cutoff,
+	)
+	out, err := exec.Command("/usr/bin/sqlite3", "-readonly", "-json", p, q).Output()
+	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
+		return nil
+	}
+	var rows []struct {
+		App   string  `json:"app"`
+		DDate float64 `json:"ddate"`
+		HData string  `json:"hdata"`
+	}
+	if err := json.Unmarshal(out, &rows); err != nil {
+		return nil
+	}
+	results := []otpEntry{}
+	for _, r := range rows {
+		rawBytes, err := hex.DecodeString(r.HData)
+		if err != nil || len(rawBytes) == 0 {
+			continue
+		}
+		pl := exec.Command("/usr/bin/plutil", "-convert", "xml1", "-o", "-", "-")
+		pl.Stdin = bytes.NewReader(rawBytes)
+		xmlOut, err := pl.Output()
+		if err != nil {
+			continue
+		}
+		title, subt, body := parseNotifPlistXML(xmlOut)
+		parts := []string{}
+		for _, s := range []string{title, subt, body} {
+			if t := strings.TrimSpace(s); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		full := strings.Join(parts, " — ")
+		code := extractOTP(full)
+		if code == "" {
+			continue
+		}
+		age := appleNow - int64(r.DDate)
+		if age < 0 {
+			age = 0
+		}
+		preview := strings.ReplaceAll(full, "\n", " ")
+		if len(preview) > 120 {
+			preview = preview[:120]
+		}
+		sender := title
+		if sender == "" {
+			sender = r.App
+		}
+		results = append(results, otpEntry{
+			Source:      "push",
+			Sender:      sender,
+			Code:        code,
+			AgeS:        age,
+			TextPreview: preview,
+		})
+	}
+	return results
+}
+
+func cmdSMS(seconds int, raw bool) {
+	results, err := readSMSOTPs(seconds)
+	if err != nil {
+		fail(err.Error(), 2)
 	}
 	if raw {
 		if len(results) == 0 {
 			fail(fmt.Sprintf("no OTP SMS in last %ds", seconds), 1)
 		}
-		fmt.Println(results[0]["code"])
+		fmt.Println(results[0].Code)
 		return
 	}
 	jout(results)
+}
+
+func cmdOTP(seconds int, raw bool) {
+	smsRows, _ := readSMSOTPs(seconds)
+	notifRows := readNotifOTPs(seconds)
+	all := append(smsRows, notifRows...)
+	sort.Slice(all, func(i, j int) bool {
+		return all[i].AgeS < all[j].AgeS
+	})
+	seen := map[string]bool{}
+	dedup := make([]otpEntry, 0, len(all))
+	for _, e := range all {
+		if seen[e.Code] {
+			continue
+		}
+		seen[e.Code] = true
+		dedup = append(dedup, e)
+	}
+	if raw {
+		if len(dedup) == 0 {
+			fail(fmt.Sprintf("no OTP in last %ds", seconds), 1)
+		}
+		fmt.Println(dedup[0].Code)
+		return
+	}
+	jout(dedup)
 }
 
 func cmdAddURI(itemID, rawURL string, force bool) {
@@ -797,7 +971,7 @@ func main() {
 			}
 		}
 		cmdTOTP(id, raw)
-	case "sms":
+	case "sms", "otp":
 		raw := false
 		secs := 180
 		for _, a := range rest {
@@ -807,7 +981,11 @@ func main() {
 				secs = n
 			}
 		}
-		cmdSMS(secs, raw)
+		if cmd == "otp" {
+			cmdOTP(secs, raw)
+		} else {
+			cmdSMS(secs, raw)
+		}
 	case "add-uri":
 		force := false
 		id, u := "", ""

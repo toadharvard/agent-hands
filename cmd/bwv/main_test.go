@@ -113,3 +113,19 @@ func TestDecodeAttributedBody(t *testing.T) {
 		t.Fatalf("decodeAttributedBody() = %q, want %q", got, msg)
 	}
 }
+
+func TestParseNotifPlistXML(t *testing.T) {
+	sample := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>app</key><string>ru.yandex.ytaxi</string>
+  <key>req</key><dict>
+    <key>titl</key><string>Yandex Go</string>
+    <key>subt</key><string>Login</string>
+    <key>body</key><string>118606 - confirmation code for log in</string>
+  </dict>
+</dict></plist>`
+	title, subt, body := parseNotifPlistXML([]byte(sample))
+	if title != "Yandex Go" || subt != "Login" || extractOTP(body) != "118606" {
+		t.Fatalf("unexpected parse: title=%q subt=%q body=%q", title, subt, body)
+	}
+}

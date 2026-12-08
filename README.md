@@ -7,7 +7,7 @@ Minimal, bash-first macOS kit for autonomous AI agents — zero focus stealing, 
 | Layer | Tools | Purpose |
 |---|---|---|
 | **Browser** | [`agent-browser`](https://agent-browser.dev) + wrapper | Isolated headless profiles & ephemeral sessions + automatic secret masking |
-| **Vault & 2FA** | `bwv` (Go) | Metadata-only Bitwarden search, plugin for `agent-browser` & `ipk`, free local TOTP, macOS SMS OTP |
+| **Vault & 2FA** | `bwv` (Go) | Metadata-only Bitwarden search, plugin for `agent-browser` & `ipk`, free local TOTP, macOS SMS & Push OTP |
 | **macOS Apps** | [`axcli`](https://github.com/andelf/axcli) | Background UI control via Accessibility API |
 | **iPhone** | [`iph`](https://github.com/HyunSeob/iphone-cli) + `ipk` (Go) | Direct iPhone control over USB/Wi-Fi + screen keep-alive, in-app PIN & OTP |
 | **Masking** | `secret-mask` (Go) | Redacts tokens/keys from browser output (swappable via `~/.config/agent-hands/mask-bin`) |
