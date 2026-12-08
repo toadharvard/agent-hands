@@ -136,7 +136,11 @@ type bwItem struct {
 	Name         string  `json:"name"`
 	FolderID     *string `json:"folderId"`
 	RevisionDate string  `json:"revisionDate"`
-	Login        *struct {
+	Fields       []struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	} `json:"fields"`
+	Login *struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 		TOTP     string `json:"totp"`
@@ -606,6 +610,60 @@ func cmdPlugin() {
 	pluginReply(map[string]any{"success": true, "credential": cred})
 }
 
+func cmdIphPin(itemID, fieldName string) {
+	if !uuidRe.MatchString(itemID) {
+		fail("iph-pin requires exact item UUID (--id <uuid>). Use 'bwv search' first.", 64)
+	}
+	var it bwItem
+	if err := json.Unmarshal(bwMust([]string{"get", "item", itemID}, true, ""), &it); err != nil {
+		fail(err.Error(), 1)
+	}
+	pin := ""
+	target := strings.ToLower(strings.TrimSpace(fieldName))
+	if target != "" {
+		for _, f := range it.Fields {
+			if strings.ToLower(strings.TrimSpace(f.Name)) == target {
+				pin = strings.TrimSpace(f.Value)
+				break
+			}
+		}
+	} else {
+		for _, f := range it.Fields {
+			if strings.ToLower(strings.TrimSpace(f.Name)) == "pin" {
+				pin = strings.TrimSpace(f.Value)
+				break
+			}
+		}
+		if pin == "" && it.Login != nil {
+			pin = strings.TrimSpace(it.Login.Password)
+		}
+	}
+	if pin == "" {
+		fail("no PIN found in item (add custom field 'pin' or store digits in password)", 3)
+	}
+	for _, r := range pin {
+		if r < '0' || r > '9' {
+			fail("PIN must contain only digits 0-9 (use --field <name> for a custom field)", 3)
+		}
+	}
+	var js strings.Builder
+	for _, r := range pin {
+		fmt.Fprintf(&js, "tap(%q);\n", string(r))
+	}
+	iphBin, err := exec.LookPath("iph")
+	if err != nil {
+		home, _ := os.UserHomeDir()
+		iphBin = filepath.Join(home, ".local", "bin", "iph")
+	}
+	cmd := exec.Command(iphBin, "script", "-")
+	cmd.Stdin = strings.NewReader(js.String())
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		fail("iph script failed: "+strings.TrimSpace(string(out)), 1)
+	}
+	jout(map[string]any{"ok": true, "id": itemID, "name": it.Name, "digits": len(pin)})
+}
+
 func usage() {
 	fmt.Fprint(os.Stderr, `usage: bwv <cmd>
   status                       vault & SMS DB status (JSON)
@@ -615,6 +673,7 @@ func usage() {
   cards [--all]                metadata-only card list (last4, exp)
   totp --id <uuid> [-r]        local RFC 6238 TOTP (free, no Premium)
   sms [seconds] [-r]           recent OTP codes from Messages chat.db
+  iph-pin --id <uuid> [--field pin]  tap numeric app PIN on iPhone via iph (no secret output)
   add-uri --id <uuid> <url>    safely append Host URI (with 0600 backup)
   plugin                       agent-browser.plugin.v1 stdio endpoint
 `)
@@ -686,6 +745,27 @@ func main() {
 			}
 		}
 		cmdSMS(secs, raw)
+	case "iph-pin":
+		id, field := "", ""
+		for i := 0; i < len(rest); i++ {
+			switch rest[i] {
+			case "--id":
+				if i+1 < len(rest) {
+					id = rest[i+1]
+					i++
+				}
+			case "--field":
+				if i+1 < len(rest) {
+					field = rest[i+1]
+					i++
+				}
+			default:
+				if id == "" {
+					id = rest[i]
+				}
+			}
+		}
+		cmdIphPin(id, field)
 	case "add-uri":
 		force := false
 		id, u := "", ""
