@@ -647,7 +647,11 @@ func cmdIphPin(itemID, fieldName string) {
 		}
 	}
 	var js strings.Builder
-	for _, r := range pin {
+	js.WriteString("sleep(400);\n")
+	for i, r := range pin {
+		if i > 0 {
+			js.WriteString("sleep(300);\n")
+		}
 		fmt.Fprintf(&js, "tap(%q);\n", string(r))
 	}
 	iphBin, err := exec.LookPath("iph")
