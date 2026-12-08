@@ -132,28 +132,54 @@ func resolvePinFromProvider(provider, itemID, field string) (string, string) {
 	return resp.Pin, resp.Name
 }
 
-func iphHasDisabledDelete(iphBin string) bool {
-	out, err := exec.Command(iphBin, "read", "--human").Output()
-	if err != nil {
-		return false
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		low := strings.ToLower(line)
-		if (strings.Contains(low, `"backspace"`) || strings.Contains(low, `"стереть"`) || strings.Contains(low, `"delete"`)) && strings.Contains(low, "(disabled)") {
-			return true
-		}
-	}
-	return false
+type iphElement struct {
+	Role     string `json:"role"`
+	Label    string `json:"label"`
+	Enabled  bool   `json:"enabled"`
+	OnScreen bool   `json:"on_screen"`
+	Frame    struct {
+		X float64 `json:"x"`
+		Y float64 `json:"y"`
+		W float64 `json:"w"`
+		H float64 `json:"h"`
+	} `json:"frame"`
 }
 
-func iphStillOnPinPad(iphBin string) bool {
-	out, err := exec.Command(iphBin, "read", "--human").Output()
+type iphScreen struct {
+	Elements []iphElement `json:"elements"`
+}
+
+func readScreen(iphBin string) (iphScreen, error) {
+	out, err := exec.Command(iphBin, "read").Output()
 	if err != nil {
-		return false
+		return iphScreen{}, err
 	}
-	s := string(out)
-	return strings.Contains(s, `"1"`) && strings.Contains(s, `"0"`) &&
-		strings.Contains(s, `"5"`) && strings.Contains(s, `"9"`)
+	var sc iphScreen
+	if err := json.Unmarshal(out, &sc); err != nil {
+		return iphScreen{}, err
+	}
+	return sc, nil
+}
+
+func extractPinPad(sc iphScreen) (map[string]string, bool) {
+	coords := map[string]string{}
+	delDisabled := false
+	for _, el := range sc.Elements {
+		if !el.OnScreen {
+			continue
+		}
+		lbl := strings.TrimSpace(el.Label)
+		low := strings.ToLower(lbl)
+		if (low == "backspace" || low == "стереть" || low == "delete") && !el.Enabled {
+			delDisabled = true
+		}
+		if len(lbl) == 1 && lbl[0] >= '0' && lbl[0] <= '9' && el.Frame.W > 0 && el.Frame.H > 0 {
+			cx := int(el.Frame.X + el.Frame.W/2)
+			cy := int(el.Frame.Y + el.Frame.H/2)
+			coords[lbl] = fmt.Sprintf("%d,%d", cx, cy)
+		}
+	}
+	return coords, delDisabled
 }
 
 func cmdPin(provider, itemID, field string) {
@@ -172,32 +198,45 @@ func cmdPin(provider, itemID, field string) {
 		}()
 	}
 
-	delWasDisabled := iphHasDisabledDelete(iphBin)
-	tapDigits := func(digits string) {
-		var js strings.Builder
-		for _, r := range digits {
-			fmt.Fprintf(&js, "tap(%q);\n", string(r))
+	sc, err := readScreen(iphBin)
+	if err != nil {
+		fail("iph read failed: "+err.Error(), 1)
+	}
+	coords, delWasDisabled := extractPinPad(sc)
+	for _, r := range pin {
+		if _, ok := coords[string(r)]; !ok {
+			fail("PIN keypad not visible on current screen (missing digit "+string(r)+")", 2)
 		}
-		c := exec.Command(iphBin, "script", "-")
-		c.Stdin = strings.NewReader(js.String())
+	}
+
+	tapFast := func(d string) {
+		c := exec.Command(iphBin, "tap", "--no-wait", coords[d])
 		if out, err := c.CombinedOutput(); err != nil {
-			fail("iph script failed: "+strings.TrimSpace(string(out)), 1)
+			fail("iph tap failed: "+strings.TrimSpace(string(out)), 1)
 		}
 	}
 
-	// Tap first digit and retry once if iOS swallowed the first HID touch (delete button stayed disabled)
-	tapDigits(pin[:1])
-	if delWasDisabled && iphHasDisabledDelete(iphBin) {
-		tapDigits(pin[:1])
+	// Tap first digit; if delete button was disabled and stayed disabled, retry first digit once
+	tapFast(pin[:1])
+	if delWasDisabled {
+		if sc2, err := readScreen(iphBin); err == nil {
+			if _, stillDis := extractPinPad(sc2); stillDis {
+				tapFast(pin[:1])
+			}
+		}
 	}
-	if len(pin) > 1 {
-		tapDigits(pin[1:])
+	for i := 1; i < len(pin); i++ {
+		time.Sleep(80 * time.Millisecond)
+		tapFast(pin[i : i+1])
 	}
 
-	time.Sleep(1 * time.Second)
-	if iphStillOnPinPad(iphBin) {
-		jout(map[string]any{"ok": false, "reason": "still_on_pin_screen", "id": itemID, "name": name, "digits": len(pin)})
-		os.Exit(2)
+	time.Sleep(800 * time.Millisecond)
+	if scEnd, err := readScreen(iphBin); err == nil {
+		endCoords, _ := extractPinPad(scEnd)
+		if len(endCoords) >= 10 {
+			jout(map[string]any{"ok": false, "reason": "still_on_pin_screen", "id": itemID, "name": name, "digits": len(pin)})
+			os.Exit(2)
+		}
 	}
 	jout(map[string]any{"ok": true, "id": itemID, "name": name, "digits": len(pin)})
 }
