@@ -129,3 +129,13 @@ func TestParseNotifPlistXML(t *testing.T) {
 		t.Fatalf("unexpected parse: title=%q subt=%q body=%q", title, subt, body)
 	}
 }
+
+func TestMaskVaultSecrets(t *testing.T) {
+	secrets := []string{"SuperSecretPass!99", "Secret"}
+	in := "value=SuperSecretPass!99&enc=SuperSecretPass%2199&short=Secret&ok=hello"
+	got := maskVaultSecrets(in, secrets)
+	want := "value=[REDACTED:VAULT]&enc=[REDACTED:VAULT]&short=[REDACTED:VAULT]&ok=hello"
+	if got != want {
+		t.Fatalf("maskVaultSecrets() = %q, want %q", got, want)
+	}
+}

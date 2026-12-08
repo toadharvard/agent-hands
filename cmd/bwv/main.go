@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -25,12 +27,16 @@ import (
 	"time"
 )
 
-const keychainService = "bwv-session"
+const (
+	keychainService     = "bwv-session"
+	keychainMaskService = "bwv-mask-secrets"
+)
 
 var (
 	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	otpSplitRe = regexp.MustCompile(`(?:^|[^\d])(\d{3})[-\s](\d{3})(?:[^\d]|$)`)
 	otpRe      = regexp.MustCompile(`(?:^|[^\d])(\d{4,8})(?:[^\d]|$)`)
+	verRe      = regexp.MustCompile(`\b\d+\.\d+(?:\.\d+)+\b`)
 	dateRe     = regexp.MustCompile(`\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b`)
 	timeRe     = regexp.MustCompile(`\b\d{1,2}:\d{2}(?::\d{2})?\b`)
 	phoneRe    = regexp.MustCompile(`\+\d[\d\s\-()]{8,}`)
@@ -81,6 +87,112 @@ func kcSet(session string) error {
 
 func kcDel() {
 	_ = exec.Command("security", "delete-generic-password", "-a", kcAccount(), "-s", keychainService).Run()
+	_ = exec.Command("security", "delete-generic-password", "-a", kcAccount(), "-s", keychainMaskService).Run()
+}
+
+func kcGetMask() []string {
+	out, err := exec.Command("security", "find-generic-password", "-a", kcAccount(), "-s", keychainMaskService, "-w").Output()
+	if err != nil {
+		return nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(out)))
+	if err != nil {
+		return nil
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	defer gr.Close()
+	plain, err := io.ReadAll(gr)
+	if err != nil {
+		return nil
+	}
+	var secrets []string
+	for _, line := range strings.Split(string(plain), "\n") {
+		if len(line) >= 6 {
+			secrets = append(secrets, line)
+		}
+	}
+	return secrets
+}
+
+func refreshMaskCache() int {
+	raw, err := bwRun([]string{"list", "items"}, true, "")
+	if err != nil {
+		return 0
+	}
+	var items []bwItem
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return 0
+	}
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if len(s) >= 6 && !strings.ContainsAny(s, "\r\n") && !seen[s] {
+			seen[s] = true
+		}
+	}
+	for _, it := range items {
+		if it.Login != nil {
+			add(it.Login.Password)
+		}
+		if it.Card != nil {
+			add(it.Card.Number)
+		}
+	}
+	secrets := make([]string, 0, len(seen))
+	for s := range seen {
+		secrets = append(secrets, s)
+	}
+	sort.Slice(secrets, func(i, j int) bool {
+		if len(secrets[i]) != len(secrets[j]) {
+			return len(secrets[i]) > len(secrets[j])
+		}
+		return secrets[i] < secrets[j]
+	})
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	_, _ = gw.Write([]byte(strings.Join(secrets, "\n")))
+	_ = gw.Close()
+	enc := base64.StdEncoding.EncodeToString(buf.Bytes())
+	_ = exec.Command("security", "add-generic-password", "-U", "-a", kcAccount(), "-s", keychainMaskService, "-w", enc).Run()
+	return len(secrets)
+}
+
+func maskVaultSecrets(in string, secrets []string) string {
+	if len(secrets) == 0 || in == "" {
+		return in
+	}
+	pairs := make([]string, 0, len(secrets)*4)
+	for _, s := range secrets {
+		if len(s) < 6 {
+			continue
+		}
+		pairs = append(pairs, s, "[REDACTED:VAULT]")
+		if esc := url.QueryEscape(s); esc != s {
+			pairs = append(pairs, esc, "[REDACTED:VAULT]")
+		}
+	}
+	return strings.NewReplacer(pairs...).Replace(in)
+}
+
+func cmdMask(refresh bool) {
+	if refresh {
+		n := refreshMaskCache()
+		jout(map[string]any{"ok": true, "cached_secrets": n})
+		return
+	}
+	data, _ := io.ReadAll(os.Stdin)
+	if len(data) == 0 {
+		return
+	}
+	secrets := kcGetMask()
+	if len(secrets) == 0 {
+		_, _ = os.Stdout.Write(data)
+		return
+	}
+	_, _ = os.Stdout.WriteString(maskVaultSecrets(string(data), secrets))
 }
 
 func bwRun(args []string, needSession bool, stdin string) ([]byte, error) {
@@ -318,6 +430,7 @@ func extractOTP(text string) string {
 	clean := phoneRe.ReplaceAllString(text, " ")
 	clean = dateRe.ReplaceAllString(clean, " ")
 	clean = timeRe.ReplaceAllString(clean, " ")
+	clean = verRe.ReplaceAllString(clean, " ")
 	if m := otpSplitRe.FindStringSubmatch(clean); len(m) == 3 {
 		return m[1] + m[2]
 	}
@@ -404,7 +517,8 @@ func cmdUnlock() {
 	if err := kcSet(strings.TrimSpace(string(out))); err != nil {
 		fail("keychain save failed: "+err.Error(), 1)
 	}
-	jout(map[string]any{"ok": true, "status": "unlocked"})
+	n := refreshMaskCache()
+	jout(map[string]any{"ok": true, "status": "unlocked", "cached_secrets": n})
 }
 
 func cmdLock() {
@@ -935,7 +1049,16 @@ func main() {
 		cmdLock()
 	case "sync":
 		bwMust([]string{"sync"}, true, "")
-		jout(map[string]any{"ok": true})
+		n := refreshMaskCache()
+		jout(map[string]any{"ok": true, "cached_secrets": n})
+	case "mask":
+		refresh := false
+		for _, a := range rest {
+			if a == "--refresh" {
+				refresh = true
+			}
+		}
+		cmdMask(refresh)
 	case "match":
 		if len(rest) < 1 {
 			fail("usage: bwv match <url>", 64)

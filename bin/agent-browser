@@ -46,7 +46,12 @@ for arg in "$@"; do
 done
 
 if [ "$should_mask" -eq 1 ]; then
-    "$REAL_BIN" "$@" | "$MASK_BIN"
+    BWV_BIN="$(command -v bwv 2>/dev/null || echo "$HOME/.local/bin/bwv")"
+    if [ -x "$BWV_BIN" ]; then
+        "$REAL_BIN" "$@" | "$MASK_BIN" | "$BWV_BIN" mask
+    else
+        "$REAL_BIN" "$@" | "$MASK_BIN"
+    fi
     exit "${PIPESTATUS[0]}"
 fi
 
