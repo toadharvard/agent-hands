@@ -16,7 +16,7 @@ Direct iOS accessibility tree + HID over USB/Wi-Fi (no iPhone Mirroring, no OCR,
   `iph script -` (JS from stdin with `read()`, `tap()`, `swipe()`, `scroll()`, `type()`) or `iph batch -` (JSON steps)
 - `ipk start | stop | status` — keep unlocked screen awake during long sessions via neutral HID Shift (`0xe1`), auto-stops on disconnect/lock
 - **In-app numeric PINs (from Bitwarden, zero secrets in chat/argv):**
-  `bwv search <app>` → `bwv iph-pin --id <uuid>` (reads custom field `pin` or numeric password, taps digits via `iph script -`)
+  `bwv search <app>` (or `bwv search "App PIN"` for length-based PINs like `App PIN (4-digit)`) → `bwv iph-pin --id <uuid>` (reads custom field `pin` or numeric password, taps digits via `iph script -`)
 - `iph --help` — full subcommands (`type`, `swipe`, `run`, `scripts`, etc.)
 
 Biometric prompts (FaceID/PIN/Passkey) cannot be bypassed; pause and ask the user.

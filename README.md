@@ -9,7 +9,7 @@ Your agents never steal your mouse, never switch your windows, never touch your 
 | Layer | Tool | What it solves |
 |---|---|---|
 | **Browser** | [`agent-browser`](https://agent-browser.dev) + `bin/agent-browser` wrapper | Isolated headless Chromium profiles & ephemeral sessions + automatic secret masking on stdout |
-| **Vault & 2FA** | `cmd/bwv` (Go stdlib) | Metadata-only Bitwarden discovery (`match`/`search`/`cards`), UUID-only `agent-browser` `credential.read` plugin, **free local RFC 6238 TOTP** (no Bitwarden Premium), macOS Messages SMS OTP |
+| **Vault & 2FA** | `cmd/bwv` (Go stdlib) | Metadata-only Bitwarden discovery (`match`/`search`/`cards`), UUID-only `agent-browser` `credential.read` plugin, **free local RFC 6238 TOTP** (no Bitwarden Premium), macOS Messages SMS OTP, zero-leak in-app iPhone PIN entry (`iph-pin`) |
 | **macOS Apps** | [`axcli`](https://github.com/andelf/axcli) | Background-safe `AXUIElement` + `CGEventPostToPid` + `ScreenCaptureKit` (no focus stealing) |
 | **iPhone** | [`iph`](https://github.com/HyunSeob/iphone-cli) + `cmd/ipk` (Go stdlib) | Direct iOS accessibility tree + HID over USB/Wi-Fi (no Mirroring, no OCR, no Xcode) + neutral HID Shift (`0xe1`) keep-alive |
 | **Secret Masking** | `cmd/secret-mask` (Go stdlib) | Redacts common tokens/keys (`ghp_`, `sk-`, `AKIA`, JWT, PEM, Bearer, URL tokens) from browser output; pluggable via `AB_MASK_BIN` or `~/.config/agent-hands/mask-bin` |
