@@ -1,0 +1,53 @@
+#!/bin/bash
+set -o pipefail
+
+# Resolve the real agent-browser binary from PATH (skipping this wrapper)
+SELF_REAL="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+REAL_BIN=""
+IFS=':' read -ra DIRS <<< "$PATH"
+for d in "${DIRS[@]}"; do
+    cand="$d/agent-browser"
+    if [ -x "$cand" ]; then
+        cand_real="$(cd "$(dirname "$cand")" && pwd)/$(basename "$cand")"
+        if [ "$cand_real" != "$SELF_REAL" ]; then
+            REAL_BIN="$cand"
+            break
+        fi
+    fi
+done
+
+if [ -z "$REAL_BIN" ]; then
+    echo "agent-browser wrapper: real agent-browser binary not found in PATH" >&2
+    exit 127
+fi
+
+# Resolve secret masker: AB_MASK_BIN env -> ~/.config/agent-hands/mask-bin -> ~/.local/bin/secret-mask
+MASK_BIN="${AB_MASK_BIN:-}"
+if [ -z "$MASK_BIN" ] && [ -f "$HOME/.config/agent-hands/mask-bin" ]; then
+    MASK_BIN="$(tr -d '\r\n' < "$HOME/.config/agent-hands/mask-bin")"
+fi
+if [ -z "$MASK_BIN" ]; then
+    MASK_BIN="$HOME/.local/bin/secret-mask"
+fi
+
+if [ "${AB_RAW:-0}" = "1" ] || [ ! -x "$MASK_BIN" ]; then
+    exec "$REAL_BIN" "$@"
+fi
+
+should_mask=0
+for arg in "$@"; do
+    case "$arg" in
+        -*) continue ;;
+        snapshot|read|get|eval|console|errors|network|open|goto|navigate)
+            should_mask=1
+            break
+            ;;
+    esac
+done
+
+if [ "$should_mask" -eq 1 ]; then
+    "$REAL_BIN" "$@" | "$MASK_BIN"
+    exit "${PIPESTATUS[0]}"
+fi
+
+exec "$REAL_BIN" "$@"
