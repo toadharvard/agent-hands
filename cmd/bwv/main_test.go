@@ -79,3 +79,37 @@ func TestItemMetaOmitsSecrets(t *testing.T) {
 		t.Fatal("expected has_totp=true")
 	}
 }
+
+func TestExtractOTP(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"Your confirmation code: 705-118.", "705118"},
+		{"118606 - confirmation code for log in to toadharvard.", "118606"},
+		{"Код подтверждения: 482 910", "482910"},
+		{"G-583920 is your Google verification code.", "583920"},
+		{"Use 4829 to verify", "4829"},
+		{"At 22:03 on 2026-12-08", ""},
+		{"Call +7 999 123-45-67 now", ""},
+	}
+	for _, tc := range cases {
+		if got := extractOTP(tc.in); got != tc.want {
+			t.Fatalf("extractOTP(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestDecodeAttributedBody(t *testing.T) {
+	msg := "Your confirmation code: 705-118."
+	blob := append([]byte("\x04\x0bstreamtyped\x81\xe8\x03NSAttributedString\x00NSString\x01\x94\x84\x01+"), byte(len(msg)))
+	blob = append(blob, []byte(msg)...)
+	blob = append(blob, 0x86, 0x84)
+	hexStr := ""
+	for _, b := range blob {
+		hexStr += string("0123456789ABCDEF"[b>>4]) + string("0123456789ABCDEF"[b&0x0f])
+	}
+	if got := decodeAttributedBody(hexStr); got != msg {
+		t.Fatalf("decodeAttributedBody() = %q, want %q", got, msg)
+	}
+}

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base32"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"hash"
@@ -24,9 +26,13 @@ import (
 const keychainService = "bwv-session"
 
 var (
-	uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	otpRe  = regexp.MustCompile(`(?:^|[^\d])(\d{4,8})(?:[^\d]|$)`)
-	nonDig = regexp.MustCompile(`\D`)
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	otpSplitRe = regexp.MustCompile(`(?:^|[^\d])(\d{3})[-\s](\d{3})(?:[^\d]|$)`)
+	otpRe      = regexp.MustCompile(`(?:^|[^\d])(\d{4,8})(?:[^\d]|$)`)
+	dateRe     = regexp.MustCompile(`\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b`)
+	timeRe     = regexp.MustCompile(`\b\d{1,2}:\d{2}(?::\d{2})?\b`)
+	phoneRe    = regexp.MustCompile(`\+\d[\d\s\-()]{8,}`)
+	nonDig     = regexp.MustCompile(`\D`)
 
 	ssoBlocklist = map[string]bool{
 		"accounts.google.com":       true,
@@ -280,13 +286,73 @@ func chatDBPath() string {
 	return filepath.Join(home, "Library", "Messages", "chat.db")
 }
 
-func smsDBReadable() bool {
+func smsDBInfo() (bool, int) {
 	p := chatDBPath()
 	if _, err := os.Stat(p); err != nil {
-		return false
+		return false, 0
 	}
-	err := exec.Command("/usr/bin/sqlite3", "-readonly", p, "SELECT 1 FROM message LIMIT 1;").Run()
-	return err == nil
+	out, err := exec.Command("/usr/bin/sqlite3", "-readonly", p, "SELECT count(*) FROM message;").Output()
+	if err != nil {
+		return false, 0
+	}
+	n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+	return true, n
+}
+
+func extractOTP(text string) string {
+	clean := phoneRe.ReplaceAllString(text, " ")
+	clean = dateRe.ReplaceAllString(clean, " ")
+	clean = timeRe.ReplaceAllString(clean, " ")
+	if m := otpSplitRe.FindStringSubmatch(clean); len(m) == 3 {
+		return m[1] + m[2]
+	}
+	if m := otpRe.FindStringSubmatch(clean); len(m) >= 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func decodeAttributedBody(hexStr string) string {
+	if hexStr == "" {
+		return ""
+	}
+	data, err := hex.DecodeString(hexStr)
+	if err != nil {
+		return ""
+	}
+	idx := bytes.Index(data, []byte("NSString"))
+	if idx < 0 {
+		return ""
+	}
+	rest := data[idx+len("NSString"):]
+	plus := bytes.IndexByte(rest, '+')
+	if plus < 0 || plus > 16 || plus+1 >= len(rest) {
+		return ""
+	}
+	pos := plus + 1
+	b := rest[pos]
+	var length, start int
+	switch b {
+	case 0x81:
+		if pos+3 > len(rest) {
+			return ""
+		}
+		length = int(binary.LittleEndian.Uint16(rest[pos+1 : pos+3]))
+		start = pos + 3
+	case 0x82:
+		if pos+5 > len(rest) {
+			return ""
+		}
+		length = int(binary.LittleEndian.Uint32(rest[pos+1 : pos+5]))
+		start = pos + 5
+	default:
+		length = int(b)
+		start = pos + 1
+	}
+	if length <= 0 || start+length > len(rest) {
+		return ""
+	}
+	return string(rest[start : start+length])
 }
 
 func cmdStatus() {
@@ -300,12 +366,14 @@ func cmdStatus() {
 	if out, err := cmd.Output(); err == nil {
 		_ = json.Unmarshal(out, &info)
 	}
+	smsOK, smsRows := smsDBInfo()
 	jout(map[string]any{
 		"bw_status":           info["status"],
 		"user":                info["userEmail"],
 		"last_sync":           info["lastSync"],
 		"session_in_keychain": sess != "",
-		"sms_db_readable":     smsDBReadable(),
+		"sms_db_readable":     smsOK,
+		"sms_db_rows":         smsRows,
 	})
 }
 
@@ -423,9 +491,9 @@ func cmdSMS(seconds int, raw bool) {
 	appleNow := time.Now().Unix() - 978307200
 	cutoffNS := (appleNow - int64(seconds)) * 1_000_000_000
 	q := fmt.Sprintf(
-		"SELECT COALESCE(h.id,'') AS sender, COALESCE(m.text,'') AS text, m.date AS mdate "+
+		"SELECT COALESCE(h.id,'') AS sender, COALESCE(m.text,'') AS text, COALESCE(HEX(m.attributedBody),'') AS abody, m.date AS mdate "+
 			"FROM message m LEFT JOIN handle h ON m.handle_id = h.ROWID "+
-			"WHERE m.is_from_me = 0 AND m.text IS NOT NULL AND m.date >= %d "+
+			"WHERE m.is_from_me = 0 AND (m.text IS NOT NULL OR m.attributedBody IS NOT NULL) AND m.date >= %d "+
 			"ORDER BY m.date DESC LIMIT 30;",
 		cutoffNS,
 	)
@@ -436,6 +504,7 @@ func cmdSMS(seconds int, raw bool) {
 	var rows []struct {
 		Sender string `json:"sender"`
 		Text   string `json:"text"`
+		ABody  string `json:"abody"`
 		MDate  int64  `json:"mdate"`
 	}
 	if len(strings.TrimSpace(string(out))) > 0 {
@@ -443,21 +512,25 @@ func cmdSMS(seconds int, raw bool) {
 	}
 	results := []map[string]any{}
 	for _, r := range rows {
-		m := otpRe.FindStringSubmatch(r.Text)
-		if len(m) < 2 {
+		txt := r.Text
+		if txt == "" {
+			txt = decodeAttributedBody(r.ABody)
+		}
+		code := extractOTP(txt)
+		if code == "" {
 			continue
 		}
 		age := appleNow - (r.MDate / 1_000_000_000)
 		if age < 0 {
 			age = 0
 		}
-		preview := strings.ReplaceAll(r.Text, "\n", " ")
+		preview := strings.ReplaceAll(txt, "\n", " ")
 		if len(preview) > 120 {
 			preview = preview[:120]
 		}
 		results = append(results, map[string]any{
 			"sender":       r.Sender,
-			"code":         m[1],
+			"code":         code,
 			"age_s":        age,
 			"text_preview": preview,
 		})

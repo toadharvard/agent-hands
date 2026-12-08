@@ -6,10 +6,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+)
+
+var (
+	otpSplitRe = regexp.MustCompile(`(?:^|[^\d])(\d{3})[-\s](\d{3})(?:[^\d]|$)`)
+	otpRe      = regexp.MustCompile(`(?:^|[^\d])(\d{4,8})(?:[^\d]|$)`)
+	dateRe     = regexp.MustCompile(`\b20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b`)
+	timeRe     = regexp.MustCompile(`\b\d{1,2}:\d{2}(?::\d{2})?\b`)
+	phoneRe    = regexp.MustCompile(`\+\d[\d\s\-()]{8,}`)
 )
 
 const (
@@ -66,7 +75,7 @@ func runDaemon(interval int) {
 		if err == nil {
 			if syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
 				// 1px corner swipe keeps screen awake without hiding on-screen keyboard or triggering status-bar scroll
-				if err := exec.Command(bin, "swipe", "0,873", "1,873").Run(); err == nil {
+				if err := exec.Command(bin, "swipe", "0,873,1,873").Run(); err == nil {
 					fails = 0
 				} else {
 					fails++
@@ -241,6 +250,78 @@ func cmdPin(provider, itemID, field string) {
 	jout(map[string]any{"ok": true, "id": itemID, "name": name, "digits": len(pin)})
 }
 
+func extractOTP(text string) string {
+	clean := phoneRe.ReplaceAllString(text, " ")
+	clean = dateRe.ReplaceAllString(clean, " ")
+	clean = timeRe.ReplaceAllString(clean, " ")
+	if m := otpSplitRe.FindStringSubmatch(clean); len(m) == 3 {
+		return m[1] + m[2]
+	}
+	if m := otpRe.FindStringSubmatch(clean); len(m) >= 2 {
+		return m[1]
+	}
+	return ""
+}
+
+func extractScreenOTPs(sc iphScreen, match string) []map[string]any {
+	want := strings.ToLower(strings.TrimSpace(match))
+	seen := map[string]bool{}
+	out := []map[string]any{}
+	for _, el := range sc.Elements {
+		lbl := strings.TrimSpace(el.Label)
+		if lbl == "" {
+			continue
+		}
+		if want != "" && !strings.Contains(strings.ToLower(lbl), want) {
+			continue
+		}
+		code := extractOTP(lbl)
+		if code == "" || seen[code] {
+			continue
+		}
+		seen[code] = true
+		preview := strings.ReplaceAll(lbl, "\n", " ")
+		if len(preview) > 140 {
+			preview = preview[:140]
+		}
+		out = append(out, map[string]any{
+			"code":         code,
+			"text_preview": preview,
+		})
+	}
+	return out
+}
+
+func cmdOTP(match string, openSMS, raw bool) {
+	iphBin := resolveBin("iph")
+	if lf, err := os.OpenFile(lockFile, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_EX)
+		defer func() {
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+			_ = lf.Close()
+		}()
+	}
+	if openSMS {
+		if out, err := exec.Command(iphBin, "launch", "com.apple.MobileSMS").CombinedOutput(); err != nil {
+			fail("iph launch MobileSMS failed: "+strings.TrimSpace(string(out)), 1)
+		}
+		time.Sleep(600 * time.Millisecond)
+	}
+	sc, err := readScreen(iphBin)
+	if err != nil {
+		fail("iph read failed: "+err.Error(), 1)
+	}
+	results := extractScreenOTPs(sc, match)
+	if raw {
+		if len(results) == 0 {
+			fail("no OTP found on iPhone screen", 1)
+		}
+		fmt.Println(results[0]["code"])
+		return
+	}
+	jout(results)
+}
+
 func main() {
 	args := os.Args[1:]
 	cmd := "status"
@@ -312,6 +393,28 @@ func main() {
 			}
 		}
 		cmdPin(provider, id, field)
+	case "otp":
+		match := ""
+		openSMS, raw := false, false
+		rest := args[1:]
+		for i := 0; i < len(rest); i++ {
+			switch rest[i] {
+			case "-r", "--raw":
+				raw = true
+			case "--sms":
+				openSMS = true
+			case "--match":
+				if i+1 < len(rest) {
+					match = rest[i+1]
+					i++
+				}
+			default:
+				if match == "" {
+					match = rest[i]
+				}
+			}
+		}
+		cmdOTP(match, openSMS, raw)
 	case "_daemon":
 		interval := 25
 		if len(args) > 1 {
@@ -321,7 +424,7 @@ func main() {
 		}
 		runDaemon(interval)
 	default:
-		fmt.Fprintln(os.Stderr, "usage: ipk start [interval_sec] | stop | status | pin [--provider bwv] --id <uuid> [--field pin]")
+		fmt.Fprintln(os.Stderr, "usage: ipk start [interval_sec] | stop | status | pin [--provider bwv] --id <uuid> [--field pin] | otp [--sms] [--match <str>] [-r]")
 		os.Exit(64)
 	}
 }
